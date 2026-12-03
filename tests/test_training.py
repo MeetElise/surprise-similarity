@@ -78,6 +78,18 @@ def test_target_train_f1_none_with_progress_does_not_crash(tiny_model_path, caps
                  show_progress=True, max_its=1)
 
 
+def test_loss_only_progress_is_not_reported_complete_early(tiny_model_path, capsys, monkeypatch):
+    """With target_train_f1=None, progress must follow the loss target instead of jumping to 100%."""
+    import surprise_similarity.string_encoder as string_encoder
+
+    reported = []
+    monkeypatch.setattr(string_encoder, "print_progress", lambda percent, *a, **k: reported.append(percent))
+    ss = SurpriseSimilarity(tiny_model_path)
+    _quiet_train(ss, capsys, keys=["dog", "potato"], queries=["jude", "food"], target_train_f1=None,
+                 target_train_loss=1e-6, show_progress=True, max_its=2)
+    assert reported and max(reported) < 100
+
+
 def test_cosine_similarity_loss_is_supported(tiny_model_path, capsys):
     ss = SurpriseSimilarity(tiny_model_path)
     _quiet_train(ss, capsys, keys=["dog", "potato"], queries=["jude", "food"], loss="CosS", max_its=1)

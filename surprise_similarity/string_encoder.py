@@ -560,7 +560,7 @@ class StringEncoder:
                 )
                 self.string_encode_cache = LRUCache(capacity=self.cache_size)
             if show_progress:
-                if target_train_f1 is None or target_train_f1 - start_train_f1 <= 0:
+                if target_train_f1 is not None and target_train_f1 - start_train_f1 <= 0:
                     percent = 100
                 else:
                     percent = min(
