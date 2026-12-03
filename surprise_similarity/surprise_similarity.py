@@ -291,10 +291,19 @@ class SurpriseSimilarity:
             weight_decay: float, default=0.01   
         """
         if template is not None:
-            queries = [
-                template.format(qry) if not isinstance(qry, list) else [template.format(itm) for itm in qry]
-                for qry in queries
-            ]
+
+            def _apply_template(qry):
+                # None means "matches no label" and must stay None rather than become "this matter is None".
+                if qry is None:
+                    return None
+                if isinstance(qry, list):
+                    return [template.format(itm) for itm in qry if itm is not None]
+                return template.format(qry)
+
+            queries = [_apply_template(qry) for qry in queries]
+            if labels is not None:
+                # labels must live in the same (templated) space as queries, otherwise no pair is ever positive.
+                labels = [_apply_template(lbl) for lbl in labels]
         assert len(keys) == len(queries), "keys and queries must be same length"
         self.string_encoder.train(
             keys,

@@ -8,6 +8,7 @@ from collections import OrderedDict
 import pickle
 import _pickle as cPickle
 import hashlib
+import warnings
 from sentence_transformers import SentenceTransformer, InputExample, losses
 from torch.utils.data import DataLoader
 from torch import nn, Tensor
@@ -110,8 +111,6 @@ class xEntropyCosSimilarityLoss(nn.Module):
         self.model = model
         self.gamma = gamma
         self.len_data = len_data
-        device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        self.device = device
         self.iter = 0
         self.tot_no_gamma = []
 
@@ -121,14 +120,17 @@ class xEntropyCosSimilarityLoss(nn.Module):
         embeddings = [self.model(sentence_feature)["sentence_embedding"] for sentence_feature in sentence_features]
         prob = torch.cosine_similarity(embeddings[0], embeddings[1])
         m = torch.nn.ReLU()
-        prob_1 = m(prob).to(self.device) + 1e-10
+        # Keep everything on the device the model produced its embeddings on (CPU, CUDA or MPS).
+        labels = labels.to(prob.device)
+        prob_1 = m(prob) + 1e-10
         prob_0 = 1 - prob_1
         output_no_gamma = -labels.view(-1) * torch.log(prob_1) - (1 - labels.view(-1)) * torch.log(prob_0)
         output_gamma = (
             -labels.view(-1) * torch.log(prob_1) * (1 - prob_1) ** self.gamma
             - (1 - labels.view(-1)) * torch.log(prob_0) * (1 - prob_0) ** self.gamma
         )
-        self.tot_no_gamma.append(torch.sum(output_no_gamma) / len(output_no_gamma))
+        # Store a plain float: keeping the tensor would hold on to its autograd graph for the whole epoch.
+        self.tot_no_gamma.append(float(torch.sum(output_no_gamma).detach() / len(output_no_gamma)))
         self.iter += 1
         return torch.sum(output_gamma) / len(output_gamma)
 
@@ -335,6 +337,80 @@ class StringEncoder:
 
         return {"precision": precision, "recall": recall, "f1": f1}
 
+    def _collate(self, batch):
+        """Tokenize a batch of InputExamples into (features per text column, labels)."""
+        device = next(self.model.parameters()).device
+        n_texts = len(batch[0].texts)
+        features = []
+        for col in range(n_texts):
+            tokenized = self.model.tokenize([example.texts[col] for example in batch])
+            features.append({k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in tokenized.items()})
+        labels = torch.tensor([example.label for example in batch], dtype=torch.float, device=device)
+        return features, labels
+
+    def _fit(self, train_examples, train_loss, epochs=3, lr=2e-5, weight_decay=0.01, batch_size=64,
+             shuffle=True, max_grad_norm=1.0):
+        """
+        Minimal training loop equivalent to sentence-transformers 2.x ``SentenceTransformer.fit`` with
+        ``scheduler="WarmupLinear"`` and ``warmup_steps=0``: AdamW, linear decay to 0 over all steps,
+        gradient clipping at ``max_grad_norm`` and no weight decay on biases / LayerNorm.
+
+        It is used instead of ``SentenceTransformer.fit`` because, since sentence-transformers 3, ``fit`` is a
+        wrapper around the HF Trainer that (a) needs the optional ``accelerate`` package and (b) sizes the
+        learning-rate schedule as ``len(dataset) // batch_size`` steps per epoch, so any dataset with fewer than
+        ``batch_size`` pairs trains with a learning rate of exactly 0.
+
+        Returns the mean training loss of the last epoch.
+        """
+        # Recent transformers releases load checkpoints in their stored dtype (sentence-t5-base is stored in fp16),
+        # while 4.x loaded them in fp32. AdamW in half precision is not stable: its eps=1e-8 underflows to 0 in fp16,
+        # the update divides by zero and the weights become NaN. Train in fp32, as before.
+        if any(p.is_floating_point() and p.dtype != torch.float32 for p in self.model.parameters()):
+            warnings.warn(
+                f"Model parameters are {next(self.model.parameters()).dtype}; converting the model to float32 "
+                "for fine-tuning (half-precision AdamW turns the weights into NaN)."
+            )
+            self.model.float()
+        batch_size = max(1, min(batch_size, len(train_examples)))
+        dataloader = DataLoader(train_examples, shuffle=shuffle, batch_size=batch_size, collate_fn=self._collate)
+        if hasattr(train_loss, "len_data"):
+            train_loss.len_data = len(dataloader)
+            train_loss.iter = 0
+        no_decay = ["bias", "LayerNorm.bias", "LayerNorm.weight"]
+        params = list(train_loss.named_parameters())
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": [p for n, p in params if not any(nd in n for nd in no_decay)], "weight_decay": weight_decay},
+                {"params": [p for n, p in params if any(nd in n for nd in no_decay)], "weight_decay": 0.0},
+            ],
+            lr=lr,
+        )
+        total_steps = len(dataloader) * epochs
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda step: max(0.0, float(total_steps - step) / float(max(1, total_steps)))
+        )
+        was_training = self.model.training
+        self.model.train()
+        epoch_losses = []
+        try:
+            for _ in range(epochs):
+                epoch_losses = []
+                for features, labels in dataloader:
+                    loss_value = train_loss(features, labels)
+                    if not torch.isfinite(loss_value):
+                        raise FloatingPointError(
+                            f"Training loss became {float(loss_value)}; stopping before the weights are corrupted."
+                        )
+                    optimizer.zero_grad()
+                    loss_value.backward()
+                    torch.nn.utils.clip_grad_norm_(train_loss.parameters(), max_grad_norm)
+                    optimizer.step()
+                    scheduler.step()
+                    epoch_losses.append(float(loss_value.detach()))
+        finally:
+            self.model.train(was_training)
+        return sum(epoch_losses) / len(epoch_losses) if epoch_losses else None
+
     def train(
         self,
         keys,
@@ -387,9 +463,9 @@ class StringEncoder:
         if self.model is None:
             self.set_model(self.model_name)
         st = time.time()
-        assert self.model_name.startswith(
-            "sentence-transformers"
-        ), "Fine tuning is only supported on sentence-transformers models"
+        assert isinstance(
+            self.model, SentenceTransformer
+        ), "Fine tuning is only supported on models that load as a sentence_transformers.SentenceTransformer"
         train_examples = []
         training_data = list(zip(keys, matching_queries))
 
@@ -401,11 +477,12 @@ class StringEncoder:
                 else:
                     train_examples.append(InputExample(texts=[text, query], label=0.05 if len(label) > 0 else 0.0))
 
-        train_dataloader = DataLoader(train_examples, shuffle=shuffle, batch_size=64)
         if loss == "xCos":
-            train_loss = xEntropyCosSimilarityLoss(self.model, len_data=len(train_dataloader), gamma=self.gamma)
+            train_loss = xEntropyCosSimilarityLoss(self.model, gamma=self.gamma)
         elif loss == "CosS":
             train_loss = losses.CosineSimilarityLoss(self.model)
+        else:
+            raise ValueError(f"Unsupported loss {loss!r}; use 'xCos' or 'CosS'")
         i = 0
         trained = False
         label_dict = {i: labels[i] for i in range(len(labels))}
@@ -413,18 +490,20 @@ class StringEncoder:
         last_progress = 0
         num_train_it = 0
         current_train_f1 = 0
-        current_train_loss = 999
+        # Unknown until the model has been trained at least once (it used to read as 0 before any training,
+        # which satisfied target_train_loss immediately).
+        current_train_loss = float("inf")
+        last_fit_loss = None
         start_train_f1 = 0
         while (
             (current_train_f1 < target_train_f1 if target_train_f1 is not None else False)
             or (current_train_loss > target_train_loss if target_train_loss is not None else False)
             or i < min_its
         ):
-            if i > max_its:
+            if i >= max_its:
                 print(
                     f"\nReached max iterations ({max_its}) to F1 of {current_train_f1} without reaching the target train ({target_train_f1})."
                 )
-                print(zip(keys, matching_queries))
                 self.max_itns = True
                 self.tot_itns = i
                 break
@@ -454,8 +533,13 @@ class StringEncoder:
                     print('fraction correct:', fraction_correct)
                     print('current_train_f1:', current_train_f1)
                 current_train_f1=fraction_correct
-                number_batches=len(train_dataloader)
-                current_train_loss = sum(train_loss.tot_no_gamma)/number_batches
+                if last_fit_loss is not None:
+                    # xCos tracks the loss without the focal term (gamma=0), which is what the stopping
+                    # criterion was designed around; other losses report their own mean loss.
+                    if getattr(train_loss, "tot_no_gamma", None):
+                        current_train_loss = sum(train_loss.tot_no_gamma) / len(train_loss.tot_no_gamma)
+                    else:
+                        current_train_loss = last_fit_loss
                 if i == 0:
                     start_train_f1 = current_train_f1
 
@@ -465,17 +549,18 @@ class StringEncoder:
                 or i < min_its
             ):
                 num_train_it += 1
-                self.model.fit(
-                    train_objectives=[(train_dataloader, train_loss)],
+                last_fit_loss = self._fit(
+                    train_examples,
+                    train_loss,
                     epochs=3,
-                    warmup_steps=0,
+                    lr=lr_factor * 2e-5,
                     weight_decay=weight_decay,
-                    optimizer_params={"lr": lr_factor * 2e-5},
-                    show_progress_bar=False,
+                    batch_size=64,
+                    shuffle=shuffle,
                 )
                 self.string_encode_cache = LRUCache(capacity=self.cache_size)
             if show_progress:
-                if target_train_f1 - start_train_f1 <= 0:
+                if target_train_f1 is not None and target_train_f1 - start_train_f1 <= 0:
                     percent = 100
                 else:
                     percent = min(
